@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.25)
-project(KinectFusion LANGUAGES CXX)
+project(KinectFusion LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -59,3 +59,55 @@ target_link_libraries(kinfu_core PUBLIC Eigen3::Eigen Ceres::ceres stb)
  
 add_executable(kinfu_run apps/main.cpp)
 target_link_libraries(kinfu_run PRIVATE kinfu_core)
+
+# ---- Vulkan ----
+
+find_package(Vulkan REQUIRED COMPONENTS glslc)
+
+set(GLFW_BUILD_DOCS     OFF CACHE BOOL "" FORCE)
+set(GLFW_BUILD_TESTS    OFF CACHE BOOL "" FORCE)
+set(GLFW_BUILD_EXAMPLES OFF CACHE BOOL "" FORCE)
+set(GLFW_INSTALL        OFF CACHE BOOL "" FORCE)
+
+FetchContent_Declare(
+  glfw
+  GIT_REPOSITORY https://github.com/glfw/glfw.git
+  GIT_TAG        3.4
+  GIT_SHALLOW    TRUE
+)
+FetchContent_Declare(
+  volk
+  GIT_REPOSITORY https://github.com/zeux/volk.git
+  GIT_TAG        vulkan-sdk-1.4.363.0
+  GIT_SHALLOW    TRUE
+)
+FetchContent_MakeAvailable(glfw volk)
+
+# Compile shaders/*.vert|frag|comp to build/shaders/*.spv
+set(SHADER_DIR ${CMAKE_BINARY_DIR}/shaders)
+file(GLOB SHADER_SOURCES ${CMAKE_SOURCE_DIR}/shaders/*.vert ${CMAKE_SOURCE_DIR}/shaders/*.frag ${CMAKE_SOURCE_DIR}/shaders/*.comp)
+foreach(SRC ${SHADER_SOURCES})
+  get_filename_component(NAME ${SRC} NAME)
+  set(SPV ${SHADER_DIR}/${NAME}.spv)
+  add_custom_command(
+    OUTPUT ${SPV}
+    COMMAND ${CMAKE_COMMAND} -E make_directory ${SHADER_DIR}
+    COMMAND Vulkan::glslc --target-env=vulkan1.3 ${SRC} -o ${SPV}
+    DEPENDS ${SRC}
+  )
+  list(APPEND SHADER_BINARIES ${SPV})
+endforeach()
+add_custom_target(shaders ALL DEPENDS ${SHADER_BINARIES})
+
+add_library(kinfu_vk
+  src/vk/context.cpp
+  src/vk/swapchain.cpp
+  src/vk/pipeline.cpp
+)
+target_include_directories(kinfu_vk PUBLIC include)
+target_link_libraries(kinfu_vk PUBLIC volk::volk glfw)
+target_compile_definitions(kinfu_vk PRIVATE SHADER_DIR="${SHADER_DIR}")
+add_dependencies(kinfu_vk shaders)
+
+add_executable(triangle apps/triangle.cpp)
+target_link_libraries(triangle PRIVATE kinfu_vk)
