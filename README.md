@@ -42,6 +42,40 @@ python tools/download_data.py freiburg1_360 freiburg1_room
 
 Sequences are extracted into `data/rgbd_dataset_<name>/`. The script also pairs RGB and depth frames by timestamp and rewrites `rgb.txt` and `depth.txt` so they line up (the originals are kept as `rgb_raw.txt` and `depth_raw.txt`). `VirtualSensor` expects this.
 
+## CPU preprocessing
+
+The CPU preprocessing API is declared in `kinfu/cpu/preprocessing.h`. For each frame, copy the depth values from `VirtualSensor` into a `kinfu::cpu::DepthImage` and pass the image and depth-camera intrinsics to `buildFramePyramid`:
+
+```cpp
+#include <kinfu/VirtualSensor.h>
+#include <kinfu/cpu/preprocessing.h>
+
+#include <algorithm>
+#include <iostream>
+
+VirtualSensor sensor;
+if (!sensor.init("data/rgbd_dataset_freiburg1_xyz")) {
+    std::cerr << "Could not load dataset\n";
+    return 1;
+}
+
+while (sensor.processNextFrame()) {
+    const auto width = sensor.getDepthImageWidth();
+    const auto height = sensor.getDepthImageHeight();
+    kinfu::cpu::DepthImage depth(width, height);
+    std::copy_n(sensor.getDepth(), depth.data.size(), depth.data.begin());
+
+    const auto levels = kinfu::cpu::buildFramePyramid(
+        depth, sensor.getDepthIntrinsics(), 3);  // Full, half, quarter resolution
+    const auto& fullResolution = levels[0];
+    // fullResolution.depth, .vertices, and .normals are ready for processing.
+}
+```
+
+`buildFramePyramid` applies the bilateral filter once, then creates the depth, vertex, and normal maps for each level. Depths are in meters; non-finite or non-positive depths are invalid and invalid outputs use `kinfu::cpu::invalidDepth` (`-infinity`). Vertex and normal map entries for invalid pixels are non-finite; check `allFinite()` before using them. Image pixels can be accessed as `image(x, y)` or through row-major `image.data[y * image.width + x]`.
+
+The default bilateral filter uses radius 2, spatial sigma 2 pixels, and depth sigma 0.04 m. To tune it, pass `kinfu::cpu::BilateralFilterParameters{radius, spatialSigma, depthSigma}` as the fourth argument to `buildFramePyramid`. `downsampleDepth`, `createVertexMap`, and `createNormalMap` are also available individually.
+
 ## Milestones
 
 | Week (report due) | Focus | Deliverable |
@@ -63,8 +97,8 @@ Foundation
 - [ ] Unit tests and CI for the CPU path
 
 CPU pipeline
-- [ ] Bilateral filter and depth pyramid
-- [ ] Vertex and normal maps
+- [x] Bilateral filter and depth pyramid
+- [x] Vertex and normal maps
 - [ ] TSDF volume and update
 - [ ] Mesh / point cloud export
 - [ ] Raycasting
@@ -105,7 +139,8 @@ cmake --build build -j
 apps/main.cpp              entry point (kinfu_run)
 include/kinfu/             headers (VirtualSensor.h)
 src/core/                  pipeline, image I/O
-src/cpu/                   CPU implementation
+include/kinfu/cpu/         CPU preprocessing API
+src/cpu/                   CPU preprocessing and backend implementation
 third_party/stb/           stb_image
 tools/download_data.py     dataset downloader
 data/                      datasets (git-ignored)

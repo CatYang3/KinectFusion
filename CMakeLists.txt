@@ -45,6 +45,7 @@ add_library(kinfu_core
   src/core/image_io.cpp
   src/core/pipeline.cpp
   src/cpu/cpu_backend.cpp
+  src/cpu/preprocessing.cpp
 )
 target_include_directories(kinfu_core PUBLIC include)
 target_link_libraries(kinfu_core PUBLIC Eigen3::Eigen stb)
