@@ -37,14 +37,6 @@ set(CXSPARSE      OFF CACHE BOOL "" FORCE)
 set(LAPACK        OFF CACHE BOOL "" FORCE)
 set(EIGENSPARSE   ON  CACHE BOOL "" FORCE)
 set(USE_CUDA      OFF CACHE BOOL "" FORCE)
- 
-FetchContent_Declare(
-  ceres
-  GIT_REPOSITORY https://github.com/ceres-solver/ceres-solver.git
-  GIT_TAG        2.2.0
-  GIT_SHALLOW    TRUE
-)
-FetchContent_MakeAvailable(ceres)
 
 add_library(stb INTERFACE)
 target_include_directories(stb INTERFACE ${CMAKE_SOURCE_DIR}/third_party/stb)
@@ -55,8 +47,8 @@ add_library(kinfu_core
   src/cpu/cpu_backend.cpp
 )
 target_include_directories(kinfu_core PUBLIC include)
-target_link_libraries(kinfu_core PUBLIC Eigen3::Eigen Ceres::ceres stb)
- 
+target_link_libraries(kinfu_core PUBLIC Eigen3::Eigen stb)
+
 add_executable(kinfu_run apps/main.cpp)
 target_link_libraries(kinfu_run PRIVATE kinfu_core)
 

@@ -12,9 +12,12 @@ After extraction the script associates RGB and depth frames by timestamp and
 rewrites rgb.txt / depth.txt so both lists have the same length and matching
 indices. VirtualSensor.h requires this. The original lists are kept as
 rgb_raw.txt and depth_raw.txt.
+
+Run `python -m pip install --upgrade certifi` to ensure the CA certificates are up to date, otherwise downloads may fail.
 """
 
 import argparse
+import certifi
 import sys
 import tarfile
 import urllib.error
@@ -27,7 +30,7 @@ BASE_URLS = [
     "https://vision.in.tum.de/rgbd/dataset",
 ]
 
-DEFAULT_SEQUENCES = ["freiburg1_xyz", "freiburg1_desk"]
+DEFAULT_SEQUENCES = ["freiburg1_xyz", ] #"freiburg1_desk" later
 
 # Maximum timestamp difference (seconds) for pairing an RGB and a depth frame.
 ASSOC_MAX_DIFF = 0.02
@@ -52,7 +55,10 @@ def download(url, dest):
             sys.stdout.flush()
 
     try:
-        urllib.request.urlretrieve(url, tmp, progress)
+        context = urllib.request.ssl.create_default_context(cafile=certifi.where())
+        with urllib.request.urlopen(url, context=context) as response:
+            with open(tmp, "wb") as f:
+                f.write(response.read())
     finally:
         sys.stdout.write("\n")
     tmp.replace(dest)
