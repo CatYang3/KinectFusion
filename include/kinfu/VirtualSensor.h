@@ -102,7 +102,7 @@ public:
 		return true;
 	}
 
-	unsigned int getCurrentFrameCnt() {
+	unsigned int getCurrentFrameCnt() const {
 		return (unsigned int)m_currentIdx;
 	}
 
@@ -111,47 +111,55 @@ public:
 		return m_colorFrame.data();
 	}
 
+	const BYTE* getColorRGBX() const {
+		return m_colorFrame.data();
+	}
+
 	// get current depth data (meters, MINF where invalid)
 	float* getDepth() {
 		return m_depthFrame.data();
 	}
 
+	const float* getDepth() const {
+		return m_depthFrame.data();
+	}
+
 	// color camera info
-	Eigen::Matrix3f getColorIntrinsics() {
+	Eigen::Matrix3f getColorIntrinsics() const {
 		return m_colorIntrinsics;
 	}
 
-	Eigen::Matrix4f getColorExtrinsics() {
+	Eigen::Matrix4f getColorExtrinsics() const {
 		return m_colorExtrinsics;
 	}
 
-	unsigned int getColorImageWidth() {
+	unsigned int getColorImageWidth() const {
 		return m_colorImageWidth;
 	}
 
-	unsigned int getColorImageHeight() {
+	unsigned int getColorImageHeight() const {
 		return m_colorImageHeight;
 	}
 
 	// depth (ir) camera info
-	Eigen::Matrix3f getDepthIntrinsics() {
+	Eigen::Matrix3f getDepthIntrinsics() const {
 		return m_depthIntrinsics;
 	}
 
-	Eigen::Matrix4f getDepthExtrinsics() {
+	Eigen::Matrix4f getDepthExtrinsics() const {
 		return m_depthExtrinsics;
 	}
 
-	unsigned int getDepthImageWidth() {
+	unsigned int getDepthImageWidth() const {
 		return m_depthImageWidth;
 	}
 
-	unsigned int getDepthImageHeight() {
+	unsigned int getDepthImageHeight() const {
 		return m_depthImageHeight;
 	}
 
 	// get current trajectory transformation
-	Eigen::Matrix4f getTrajectory() {
+	Eigen::Matrix4f getTrajectory() const {
 		return m_currentTrajectory;
 	}
 
