@@ -93,22 +93,23 @@ cmake --build build --target cpu_preprocessing_test
 ctest --test-dir build --output-on-failure
 ```
 
-The test checks bilateral noise reduction and invalid-pixel handling, depth downsampling, vertex projection, normal orientation, and pyramid dimensions/intrinsics. It writes `preprocessing_visuals/depth_input.png`, `depth_filtered.png`, and `normal_map.png` into the build directory (magenta marks invalid pixels). When the local `fr1/xyz` dataset is present, it also processes the first two frames with `VirtualSensor`, writes the first frame's filtered-depth and normal-map previews, and exports `preprocessing_visuals/frame_0.off` and `frame_1.off`. These OFF meshes contain the filtered camera-space vertices and triangles; triangles spanning edges larger than 2 cm are omitted. Open the OFF files in a mesh viewer or load them in MATLAB:
+The test checks bilateral noise reduction and invalid-pixel handling, depth downsampling, vertex projection, normal orientation, and pyramid dimensions/intrinsics. It writes `preprocessing_visuals/depth_input.png`, `depth_filtered.png`, and `normal_map.png` into the build directory (magenta marks invalid pixels). When the local `fr1/xyz` dataset is present, it also processes the first two frames with `VirtualSensor`, writes the first frame's filtered-depth and normal-map previews, and exports colored `COFF` meshes as `preprocessing_visuals/frame_0.off` and `frame_1.off`. Each mesh uses filtered camera-space vertices, RGBX color sampled from the corresponding color frame, and triangles spanning no edge larger than 2 cm. Depth points are projected into the color camera using the sensor's depth/color intrinsics and extrinsics. Open the meshes in a viewer or load them in MATLAB:
 
 ```matlab
 function show_off(filename)
     fid = fopen(filename, 'r');
     assert(fid >= 0, 'Could not open OFF file: %s', filename);
     cleanup = onCleanup(@() fclose(fid));
-    assert(strcmp(strtrim(fgetl(fid)), 'OFF'), 'Expected OFF file');
+    assert(strcmp(strtrim(fgetl(fid)), 'COFF'), 'Expected colored OFF (COFF) file');
     counts = fscanf(fid, '%d', 3);
     vertexCount = counts(1);
     faceCount = counts(2);
-    vertices = fscanf(fid, '%f', [3, vertexCount])';
+    vertices = fscanf(fid, '%f', [7, vertexCount])';
     facesWithSize = fscanf(fid, '%d', [4, faceCount])';
     faces = facesWithSize(:, 2:4) + 1; % OFF uses zero-based vertex indices.
     trisurf(faces, vertices(:,1), vertices(:,2), vertices(:,3), ...
-        vertices(:,3), 'EdgeColor', 'none');
+        'FaceVertexCData', vertices(:,4:6) / 255, ...
+        'FaceColor', 'interp', 'EdgeColor', 'none');
     axis equal;
     xlabel('X (m)'); ylabel('Y (m)'); zlabel('Z (m)');
     cameratoolbar;

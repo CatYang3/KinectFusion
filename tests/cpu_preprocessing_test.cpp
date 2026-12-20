@@ -6,6 +6,7 @@
 #include <array>
 #include <cmath>
 #include <cstddef>
+#include <cstdint>
 #include <filesystem>
 #include <fstream>
 #include <iomanip>
@@ -83,11 +84,59 @@ void writeNormalImage(const std::filesystem::path& path,
 std::pair<std::size_t, std::size_t> writeOffMesh(
     const std::filesystem::path& path,
     const FrameLevel& frame,
+    const VirtualSensor& sensor,
     float edgeThreshold) {
     const std::size_t pixelCount = frame.width * frame.height;
     require(frame.width > 1 && frame.height > 1 &&
-                frame.vertices.size() == pixelCount,
+                frame.vertices.size() == pixelCount &&
+                sensor.getColorRGBX() != nullptr,
             "Cannot export malformed vertex map to OFF");
+
+    const std::size_t colorWidth = sensor.getColorImageWidth();
+    const std::size_t colorHeight = sensor.getColorImageHeight();
+    const BYTE* colorMap = sensor.getColorRGBX();
+    const Eigen::Matrix3f colorIntrinsics = sensor.getColorIntrinsics();
+    const Eigen::Matrix4f depthToColor =
+        sensor.getColorExtrinsics() * sensor.getDepthExtrinsics().inverse();
+    require(colorWidth > 0 && colorHeight > 0 && colorIntrinsics.allFinite() &&
+                depthToColor.allFinite(),
+            "Cannot project vertices with invalid color camera parameters");
+    std::vector<std::array<unsigned char, 4>> vertexColors(pixelCount,
+                                                             {0, 0, 0, 0});
+    for (std::size_t i = 0; i < pixelCount; ++i) {
+        const Eigen::Vector3f& vertex = frame.vertices[i];
+        if (!vertex.allFinite()) {
+            continue;
+        }
+
+        const Eigen::Vector4f depthPoint(vertex.x(), vertex.y(), vertex.z(), 1.0f);
+        const Eigen::Vector3f colorPoint = (depthToColor * depthPoint).head<3>();
+        if (!colorPoint.allFinite() || colorPoint.z() <= 0.0f) {
+            continue;
+        }
+        const Eigen::Vector3f projected = colorIntrinsics * colorPoint;
+        if (!projected.allFinite() || projected.z() <= 0.0f) {
+            continue;
+        }
+
+        const auto colorX = static_cast<std::int64_t>(
+            std::floor(projected.x() / projected.z()));
+        const auto colorY = static_cast<std::int64_t>(
+            std::floor(projected.y() / projected.z()));
+        if (colorX < 0 || colorY < 0 ||
+            colorX >= static_cast<std::int64_t>(colorWidth) ||
+            colorY >= static_cast<std::int64_t>(colorHeight)) {
+            continue;
+        }
+
+        const std::size_t colorIndex =
+            static_cast<std::size_t>(colorY) * colorWidth +
+            static_cast<std::size_t>(colorX);
+        vertexColors[i] = {colorMap[4 * colorIndex],
+                           colorMap[4 * colorIndex + 1],
+                           colorMap[4 * colorIndex + 2],
+                           colorMap[4 * colorIndex + 3]};
+    }
 
     const std::size_t invalidIndex = std::numeric_limits<std::size_t>::max();
     std::vector<std::size_t> vertexIndices(pixelCount, invalidIndex);
@@ -129,13 +178,23 @@ std::pair<std::size_t, std::size_t> writeOffMesh(
 
     std::ofstream output(path);
     require(output.good(), "Cannot write OFF mesh: " + path.string());
-    output << "OFF\n" << validVertexCount << ' ' << faces.size() << " 0\n";
+    output << "COFF\n" << validVertexCount << ' ' << faces.size() << " 0\n";
     output << std::setprecision(std::numeric_limits<float>::max_digits10);
-    for (const Eigen::Vector3f& vertex : frame.vertices) {
+    std::size_t coloredVertexCount = 0;
+    for (std::size_t i = 0; i < pixelCount; ++i) {
+        const Eigen::Vector3f& vertex = frame.vertices[i];
         if (vertex.allFinite()) {
-            output << vertex.x() << ' ' << vertex.y() << ' ' << vertex.z() << '\n';
+            const auto& color = vertexColors[i];
+            output << vertex.x() << ' ' << vertex.y() << ' ' << vertex.z() << ' '
+                   << static_cast<unsigned int>(color[0]) << ' '
+                   << static_cast<unsigned int>(color[1]) << ' '
+                   << static_cast<unsigned int>(color[2]) << ' '
+                   << static_cast<unsigned int>(color[3]) << '\n';
+            coloredVertexCount += color[3] != 0 ? 1 : 0;
         }
     }
+    require(coloredVertexCount > 0,
+            "No valid depth vertices projected into the color image");
     for (const auto& face : faces) {
         output << "3 " << face[0] << ' ' << face[1] << ' ' << face[2] << '\n';
     }
@@ -149,17 +208,32 @@ std::pair<std::size_t, std::size_t> writeOffMesh(
     std::size_t edgeCount = 0;
     require(static_cast<bool>(verification >> signature >> writtenVertexCount >>
                               writtenFaceCount >> edgeCount) &&
-                signature == "OFF" && writtenVertexCount == validVertexCount &&
+                signature == "COFF" && writtenVertexCount == validVertexCount &&
                 writtenFaceCount == faces.size(),
-            "OFF header or counts are invalid: " + path.string());
+            "COFF header or counts are invalid: " + path.string());
+    std::array<unsigned int, 3> firstColor{};
+    bool hasColorVariation = false;
     for (std::size_t i = 0; i < writtenVertexCount; ++i) {
         float x = 0.0f;
         float y = 0.0f;
         float z = 0.0f;
-        require(static_cast<bool>(verification >> x >> y >> z) &&
+        std::array<unsigned int, 4> color{};
+        require(static_cast<bool>(verification >> x >> y >> z >> color[0] >>
+                                  color[1] >> color[2] >> color[3]) &&
                     std::isfinite(x) && std::isfinite(y) && std::isfinite(z),
-                "OFF mesh contains an invalid vertex: " + path.string());
+                "COFF mesh contains an invalid vertex: " + path.string());
+        require(std::all_of(color.begin(), color.end(),
+                            [](unsigned int channel) { return channel <= 255; }),
+                "COFF mesh contains an invalid color: " + path.string());
+        if (i == 0) {
+            firstColor = {color[0], color[1], color[2]};
+        } else if (color[0] != firstColor[0] || color[1] != firstColor[1] ||
+                   color[2] != firstColor[2]) {
+            hasColorVariation = true;
+        }
     }
+    require(hasColorVariation,
+            "COFF mesh does not contain varying per-vertex color values");
     for (std::size_t i = 0; i < writtenFaceCount; ++i) {
         std::size_t faceSize = 0;
         std::array<std::size_t, 3> indices{};
@@ -168,7 +242,7 @@ std::pair<std::size_t, std::size_t> writeOffMesh(
                     faceSize == 3 && indices[0] < writtenVertexCount &&
                     indices[1] < writtenVertexCount &&
                     indices[2] < writtenVertexCount,
-                "OFF mesh contains an invalid triangle: " + path.string());
+                "COFF mesh contains an invalid triangle: " + path.string());
     }
     return {validVertexCount, faces.size()};
 }
@@ -340,7 +414,7 @@ void testVirtualSensorIntegration(const std::filesystem::path& outputDirectory) 
         const std::filesystem::path meshPath =
             outputDirectory / ("frame_" + std::to_string(frameIndex) + ".off");
         const auto [meshVertexCount, faceCount] =
-            writeOffMesh(meshPath, levels[0], 0.02f);
+            writeOffMesh(meshPath, levels[0], sensor, 0.02f);
         require(meshVertexCount > 0 && faceCount > 0,
                 "OFF mesh has no usable vertices or faces: " + meshPath.string());
         std::cout << "Wrote " << meshPath.string() << " (" << meshVertexCount
