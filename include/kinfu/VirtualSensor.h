@@ -158,7 +158,7 @@ public:
 		return m_depthImageHeight;
 	}
 
-	// get current trajectory transformation
+	// Get the current camera-to-world pose from the TUM ground-truth trajectory.
 	Eigen::Matrix4f getTrajectory() const {
 		return m_currentTrajectory;
 	}
@@ -246,14 +246,13 @@ private:
 		while (file >> timestamp >> tx >> ty >> tz >> qx >> qy >> qz >> qw) {
 			// Eigen's constructor takes the scalar part (w) first
 			Eigen::Quaternionf rot(qw, qx, qy, qz);
-			if (rot.norm() == 0) break;
+			if (!std::isfinite(rot.norm()) || rot.norm() == 0) break;
+			rot.normalize();
 
 			Eigen::Matrix4f transf;
 			transf.setIdentity();
 			transf.block<3, 3>(0, 0) = rot.toRotationMatrix();
 			transf.block<3, 1>(0, 3) = Eigen::Vector3f(tx, ty, tz);
-
-			transf = transf.inverse().eval();
 
 			timestamps.push_back(timestamp);
 			result.push_back(transf);

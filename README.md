@@ -20,7 +20,7 @@ Each frame goes through four stages:
 
 1. **Surface measurement:** bilateral filter on the depth map, then vertex and normal maps on 3 pyramid levels.
 2. **Pose estimation:** point-to-plane ICP with projective data association, coarse to fine with 4, 5 and 10 iterations. Each iteration builds a 6×6 system that we solve with Cholesky. Poorly conditioned or very large updates are rejected.
-3. **TSDF fusion:** a 3 m³ volume, 256³ by default (about 1.2 cm per voxel) and up to 512³. Each voxel keeps a 16-bit distance and a weight, updated as a weighted running average.
+3. **TSDF fusion:** a 3 m³ volume, 256³ by default (about 1.2 cm per voxel) and up to 512³. Each voxel keeps a truncated signed distance and an observation weight, updated as a weighted running average.
 4. **Surface prediction:** raycast the volume with ray skipping and interpolate at the zero crossing. The result is the reference for tracking the next frame.
 
 Frames whose pose is rejected are not fused.
@@ -84,6 +84,27 @@ If adding the code to the existing `kinfu_run` app, it already links `kinfu_core
 
 The default bilateral filter uses radius 2, spatial sigma 2 pixels, and depth sigma 0.04 m. To tune it, pass `kinfu::cpu::BilateralFilterParameters{radius, spatialSigma, depthSigma}` as the third argument to `buildFramePyramid`. Lower-level functions are available individually and accept a `std::span` over row-major depth data plus its dimensions.
 
+### CPU TSDF fusion
+
+The first fusion implementation is in `kinfu/cpu/tsdf.h`. `TsdfVolume` stores normalized signed distances in `[-1, 1]` and observation weights. Its origin is the world-space minimum corner; voxels are addressed with x varying fastest. `fuseDepthFrame` takes the row-major depth image, camera intrinsics, and a camera-to-world pose, projects each voxel center into the depth image, and applies a capped running average for measurements within the truncation band. TUM ground-truth poses use the standard camera-to-world convention and are exposed by `VirtualSensor::getTrajectory()` for frame-by-frame fusion:
+
+Pose estimation is not implemented yet; for now, callers supply the pose directly. The TSDF test exercises synthetic planes and fuses consecutive fr1/xyz depth frames with their loaded ground-truth poses.
+
+```cpp
+kinfu::cpu::TsdfVolume volume(256, 256, 256, 0.012f, 0.04f,
+                              Eigen::Vector3f(-1.5f, -1.5f, 0.0f));
+while (sensor.processNextFrame()) {
+    kinfu::cpu::fuseDepthFrame(
+        volume,
+        std::span<const float>(sensor.getDepth(),
+            sensor.getDepthImageWidth() * sensor.getDepthImageHeight()),
+        sensor.getDepthImageWidth(), sensor.getDepthImageHeight(),
+        sensor.getDepthIntrinsics(), sensor.getTrajectory());
+}
+```
+
+Run the TSDF unit tests (including the local fr1/xyz ground-truth sequence test when the dataset is downloaded) with `cmake --build build --target cpu_tsdf_test` followed by `ctest --test-dir build -R cpu_tsdf_test --output-on-failure`.
+
 ### Preprocessing tests and visual output
 
 Build and run the synthetic CPU preprocessing test with:
@@ -141,7 +162,7 @@ Foundation
 CPU pipeline
 - [x] Bilateral filter and depth pyramid
 - [x] Vertex and normal maps
-- [ ] TSDF volume and update
+- [x] TSDF volume and update (CPU, using ground-truth poses)
 - [ ] Mesh / point cloud export
 - [ ] Raycasting
 - [ ] Point-to-plane ICP with 6×6 solve and update rejection
