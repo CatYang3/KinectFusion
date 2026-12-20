@@ -50,7 +50,6 @@ The CPU preprocessing API is declared in `kinfu/cpu/preprocessing.h`. For each f
 #include <kinfu/VirtualSensor.h>
 #include <kinfu/cpu/preprocessing.h>
 
-#include <algorithm>
 #include <iostream>
 
 VirtualSensor sensor;
@@ -60,21 +59,27 @@ if (!sensor.init("data/rgbd_dataset_freiburg1_xyz")) {
 }
 
 while (sensor.processNextFrame()) {
-    const auto width = sensor.getDepthImageWidth();
-    const auto height = sensor.getDepthImageHeight();
-    kinfu::cpu::DepthImage depth(width, height);
-    std::copy_n(sensor.getDepth(), depth.data.size(), depth.data.begin());
-
-    const auto levels = kinfu::cpu::buildFramePyramid(
-        depth, sensor.getDepthIntrinsics(), 3);  // Full, half, quarter resolution
+    const auto levels = kinfu::cpu::buildFramePyramid(sensor, 3);
+    // Full, half, quarter resolution; uses the sensor's depth buffer and intrinsics.
     const auto& fullResolution = levels[0];
     // fullResolution.depth, .vertices, and .normals are ready for processing.
 }
 ```
 
-`buildFramePyramid` applies the bilateral filter once, then creates the depth, vertex, and normal maps for each level. Depths are in meters; non-finite or non-positive depths are invalid and invalid outputs use `kinfu::cpu::invalidDepth` (`-infinity`). Vertex and normal map entries for invalid pixels are non-finite; check `allFinite()` before using them. Image pixels can be accessed as `image(x, y)` or through row-major `image.data[y * image.width + x]`.
+`buildFramePyramid` reads `VirtualSensor`'s current depth buffer, image dimensions, and depth intrinsics directly; no input-frame copy or replacement image type is needed. It applies the bilateral filter once, then creates depth, vertex, and normal maps for each level. Each `FrameLevel` stores its `width` and `height`; maps are row-major vectors indexed by `y * width + x`. Depths are in meters; non-finite or non-positive depths are invalid and invalid depth outputs use the sensor's `MINF` convention (also exposed as `kinfu::cpu::invalidDepth`). Invalid vertex and normal entries have non-finite components; check `allFinite()` before using them.
 
-The default bilateral filter uses radius 2, spatial sigma 2 pixels, and depth sigma 0.04 m. To tune it, pass `kinfu::cpu::BilateralFilterParameters{radius, spatialSigma, depthSigma}` as the fourth argument to `buildFramePyramid`. `downsampleDepth`, `createVertexMap`, and `createNormalMap` are also available individually.
+The default bilateral filter uses radius 2, spatial sigma 2 pixels, and depth sigma 0.04 m. To tune it, pass `kinfu::cpu::BilateralFilterParameters{radius, spatialSigma, depthSigma}` as the third argument to `buildFramePyramid`. Lower-level functions are available individually and accept a `std::span` over row-major depth data plus its dimensions.
+
+### Preprocessing tests and visual output
+
+Build and run the synthetic CPU preprocessing test with:
+
+```bash
+cmake --build build --target cpu_preprocessing_test
+ctest --test-dir build --output-on-failure
+```
+
+The test checks bilateral noise reduction and invalid-pixel handling, depth downsampling, vertex projection, normal orientation, and pyramid dimensions/intrinsics. It also writes `preprocessing_visuals/depth_input.png`, `depth_filtered.png`, and `normal_map.png` into the build directory (magenta marks invalid pixels). Open those images to visually compare the noisy input, filtered depth, and camera-facing normal map. When the local `fr1/xyz` dataset is present, the test also runs `VirtualSensor` through the sensor-based pyramid overload and writes filtered-depth and normal-map previews for its first frame. To choose another output directory, run `cpu_preprocessing_test <directory>`.
 
 ## Milestones
 

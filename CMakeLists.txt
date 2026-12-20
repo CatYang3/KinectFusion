@@ -53,6 +53,17 @@ target_link_libraries(kinfu_core PUBLIC Eigen3::Eigen stb)
 add_executable(kinfu_run apps/main.cpp)
 target_link_libraries(kinfu_run PRIVATE kinfu_core)
 
+option(KINFU_BUILD_TESTS "Build KinectFusion CPU tests" ON)
+if(KINFU_BUILD_TESTS)
+  enable_testing()
+  add_executable(cpu_preprocessing_test tests/cpu_preprocessing_test.cpp)
+  target_link_libraries(cpu_preprocessing_test PRIVATE kinfu_core)
+  target_compile_definitions(cpu_preprocessing_test PRIVATE
+    KINFU_SOURCE_DIR="${CMAKE_SOURCE_DIR}"
+  )
+  add_test(NAME cpu_preprocessing_test COMMAND cpu_preprocessing_test)
+endif()
+
 # ---- Vulkan ----
 
 find_package(Vulkan REQUIRED COMPONENTS glslc)
