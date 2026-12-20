@@ -7,7 +7,10 @@
 #include <cmath>
 #include <cstddef>
 #include <filesystem>
+#include <fstream>
+#include <iomanip>
 #include <iostream>
+#include <limits>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -75,6 +78,99 @@ void writeNormalImage(const std::filesystem::path& path,
                            static_cast<int>(height), 3, pixels.data(),
                            static_cast<int>(width * 3)) != 0,
             "Failed to write visual confirmation image: " + path.string());
+}
+
+std::pair<std::size_t, std::size_t> writeOffMesh(
+    const std::filesystem::path& path,
+    const FrameLevel& frame,
+    float edgeThreshold) {
+    const std::size_t pixelCount = frame.width * frame.height;
+    require(frame.width > 1 && frame.height > 1 &&
+                frame.vertices.size() == pixelCount,
+            "Cannot export malformed vertex map to OFF");
+
+    const std::size_t invalidIndex = std::numeric_limits<std::size_t>::max();
+    std::vector<std::size_t> vertexIndices(pixelCount, invalidIndex);
+    std::size_t validVertexCount = 0;
+    for (std::size_t i = 0; i < pixelCount; ++i) {
+        if (frame.vertices[i].allFinite()) {
+            vertexIndices[i] = validVertexCount++;
+        }
+    }
+
+    std::vector<std::array<std::size_t, 3>> faces;
+    faces.reserve((frame.width - 1) * (frame.height - 1) * 2);
+    const auto addFaceIfContinuous = [&](std::size_t a, std::size_t b, std::size_t c) {
+        if (vertexIndices[a] == invalidIndex || vertexIndices[b] == invalidIndex ||
+            vertexIndices[c] == invalidIndex) {
+            return;
+        }
+        const Eigen::Vector3f& va = frame.vertices[a];
+        const Eigen::Vector3f& vb = frame.vertices[b];
+        const Eigen::Vector3f& vc = frame.vertices[c];
+        if ((va - vb).norm() < edgeThreshold &&
+            (va - vc).norm() < edgeThreshold &&
+            (vb - vc).norm() < edgeThreshold) {
+            faces.push_back(
+                {vertexIndices[a], vertexIndices[b], vertexIndices[c]});
+        }
+    };
+
+    for (std::size_t y = 0; y + 1 < frame.height; ++y) {
+        for (std::size_t x = 0; x + 1 < frame.width; ++x) {
+            const std::size_t topLeft = y * frame.width + x;
+            const std::size_t bottomLeft = topLeft + frame.width;
+            const std::size_t topRight = topLeft + 1;
+            const std::size_t bottomRight = bottomLeft + 1;
+            addFaceIfContinuous(topLeft, bottomLeft, topRight);
+            addFaceIfContinuous(bottomLeft, bottomRight, topRight);
+        }
+    }
+
+    std::ofstream output(path);
+    require(output.good(), "Cannot write OFF mesh: " + path.string());
+    output << "OFF\n" << validVertexCount << ' ' << faces.size() << " 0\n";
+    output << std::setprecision(std::numeric_limits<float>::max_digits10);
+    for (const Eigen::Vector3f& vertex : frame.vertices) {
+        if (vertex.allFinite()) {
+            output << vertex.x() << ' ' << vertex.y() << ' ' << vertex.z() << '\n';
+        }
+    }
+    for (const auto& face : faces) {
+        output << "3 " << face[0] << ' ' << face[1] << ' ' << face[2] << '\n';
+    }
+    require(output.good(), "Failed while writing OFF mesh: " + path.string());
+    output.close();
+
+    std::ifstream verification(path);
+    std::string signature;
+    std::size_t writtenVertexCount = 0;
+    std::size_t writtenFaceCount = 0;
+    std::size_t edgeCount = 0;
+    require(static_cast<bool>(verification >> signature >> writtenVertexCount >>
+                              writtenFaceCount >> edgeCount) &&
+                signature == "OFF" && writtenVertexCount == validVertexCount &&
+                writtenFaceCount == faces.size(),
+            "OFF header or counts are invalid: " + path.string());
+    for (std::size_t i = 0; i < writtenVertexCount; ++i) {
+        float x = 0.0f;
+        float y = 0.0f;
+        float z = 0.0f;
+        require(static_cast<bool>(verification >> x >> y >> z) &&
+                    std::isfinite(x) && std::isfinite(y) && std::isfinite(z),
+                "OFF mesh contains an invalid vertex: " + path.string());
+    }
+    for (std::size_t i = 0; i < writtenFaceCount; ++i) {
+        std::size_t faceSize = 0;
+        std::array<std::size_t, 3> indices{};
+        require(static_cast<bool>(verification >> faceSize >> indices[0] >>
+                                  indices[1] >> indices[2]) &&
+                    faceSize == 3 && indices[0] < writtenVertexCount &&
+                    indices[1] < writtenVertexCount &&
+                    indices[2] < writtenVertexCount,
+                "OFF mesh contains an invalid triangle: " + path.string());
+    }
+    return {validVertexCount, faces.size()};
 }
 
 void testBilateralFilterAndVisuals(const std::filesystem::path& outputDirectory) {
@@ -209,26 +305,47 @@ void testVirtualSensorIntegration(const std::filesystem::path& outputDirectory) 
 
     VirtualSensor sensor;
     require(sensor.init(datasetDirectory.string()), "VirtualSensor failed to initialize dataset");
-    require(sensor.processNextFrame(), "VirtualSensor failed to load first dataset frame");
-    const std::vector<FrameLevel> levels = kinfu::cpu::buildFramePyramid(sensor, 3);
-    require(levels.size() == 3 && levels[0].width == sensor.getDepthImageWidth() &&
-                levels[0].height == sensor.getDepthImageHeight(),
-            "Sensor-driven pyramid dimensions do not match the depth frame");
+    for (std::size_t frameIndex = 0; frameIndex < 2; ++frameIndex) {
+        require(sensor.processNextFrame(),
+                "VirtualSensor failed to load dataset frame " +
+                    std::to_string(frameIndex));
+        const std::vector<FrameLevel> levels =
+            kinfu::cpu::buildFramePyramid(sensor, 3);
+        require(levels.size() == 3 &&
+                    levels[0].width == sensor.getDepthImageWidth() &&
+                    levels[0].height == sensor.getDepthImageHeight(),
+                "Sensor-driven pyramid dimensions do not match the depth frame");
 
-    const std::size_t validVertexCount = static_cast<std::size_t>(std::count_if(
-        levels[0].vertices.begin(), levels[0].vertices.end(),
-        [](const Eigen::Vector3f& vertex) { return vertex.allFinite(); }));
-    const std::size_t validNormalCount = static_cast<std::size_t>(std::count_if(
-        levels[0].normals.begin(), levels[0].normals.end(),
-        [](const Eigen::Vector3f& normal) { return normal.allFinite(); }));
-    require(validVertexCount > 0 && validNormalCount > 0,
-            "Sensor-driven maps contain no valid geometry");
+        const std::size_t validVertexCount = static_cast<std::size_t>(
+            std::count_if(levels[0].vertices.begin(), levels[0].vertices.end(),
+                          [](const Eigen::Vector3f& vertex) {
+                              return vertex.allFinite();
+                          }));
+        const std::size_t validNormalCount = static_cast<std::size_t>(
+            std::count_if(levels[0].normals.begin(), levels[0].normals.end(),
+                          [](const Eigen::Vector3f& normal) {
+                              return normal.allFinite();
+                          }));
+        require(validVertexCount > 0 && validNormalCount > 0,
+                "Sensor-driven maps contain no valid geometry");
 
-    writeDepthImage(outputDirectory / "dataset_depth_filtered.png",
-                    levels[0].depth, levels[0].width, levels[0].height,
-                    0.3f, 5.0f);
-    writeNormalImage(outputDirectory / "dataset_normal_map.png",
-                     levels[0].normals, levels[0].width, levels[0].height);
+        if (frameIndex == 0) {
+            writeDepthImage(outputDirectory / "dataset_depth_filtered.png",
+                            levels[0].depth, levels[0].width, levels[0].height,
+                            0.3f, 5.0f);
+            writeNormalImage(outputDirectory / "dataset_normal_map.png",
+                             levels[0].normals, levels[0].width, levels[0].height);
+        }
+
+        const std::filesystem::path meshPath =
+            outputDirectory / ("frame_" + std::to_string(frameIndex) + ".off");
+        const auto [meshVertexCount, faceCount] =
+            writeOffMesh(meshPath, levels[0], 0.02f);
+        require(meshVertexCount > 0 && faceCount > 0,
+                "OFF mesh has no usable vertices or faces: " + meshPath.string());
+        std::cout << "Wrote " << meshPath.string() << " (" << meshVertexCount
+                  << " vertices, " << faceCount << " faces).\n";
+    }
 }
 
 }  // namespace
