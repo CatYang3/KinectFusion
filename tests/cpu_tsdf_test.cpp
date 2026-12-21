@@ -1,6 +1,10 @@
 #include "kinfu/VirtualSensor.h"
 #include "kinfu/cpu/tsdf.h"
 
+#include <stb_image_write.h>
+
+#include <algorithm>
+#include <array>
 #include <cmath>
 #include <filesystem>
 #include <iostream>
@@ -18,7 +22,48 @@ void require(bool condition, const std::string& message) {
     }
 }
 
-void testSyntheticPlaneFusion() {
+void writeTsdfSlice(const std::filesystem::path& path,
+                    const kinfu::cpu::TsdfVolume& volume,
+                    std::size_t ySlice) {
+    constexpr std::size_t pixelsPerVoxel = 32;
+    require(ySlice < volume.height(), "TSDF visualization slice is outside the volume");
+    const std::size_t width = volume.width() * pixelsPerVoxel;
+    const std::size_t height = volume.depth() * pixelsPerVoxel;
+    std::vector<unsigned char> pixels(width * height * 3, 0);
+    for (std::size_t z = 0; z < volume.depth(); ++z) {
+        for (std::size_t x = 0; x < volume.width(); ++x) {
+            const kinfu::cpu::TsdfVoxel& voxel = volume.at(x, ySlice, z);
+            if (voxel.weight <= 0.0f) {
+                continue;
+            }
+            const float distance = std::clamp(voxel.distance, -1.0f, 1.0f);
+            const unsigned char red = static_cast<unsigned char>(
+                255.0f * (distance < 0.0f ? 1.0f : 1.0f - distance));
+            const unsigned char green = static_cast<unsigned char>(
+                255.0f * (1.0f - std::abs(distance)));
+            const unsigned char blue = static_cast<unsigned char>(
+                255.0f * (distance > 0.0f ? 1.0f : 1.0f + distance));
+            const std::size_t imageZ = volume.depth() - 1 - z;
+            for (std::size_t pixelY = imageZ * pixelsPerVoxel;
+                 pixelY < (imageZ + 1) * pixelsPerVoxel; ++pixelY) {
+                for (std::size_t pixelX = x * pixelsPerVoxel;
+                     pixelX < (x + 1) * pixelsPerVoxel; ++pixelX) {
+                    const std::size_t index = (pixelY * width + pixelX) * 3;
+                    pixels[index] = red;
+                    pixels[index + 1] = green;
+                    pixels[index + 2] = blue;
+                }
+            }
+        }
+    }
+
+    require(stbi_write_png(path.string().c_str(), static_cast<int>(width),
+                           static_cast<int>(height), 3, pixels.data(),
+                           static_cast<int>(width * 3)) != 0,
+            "Failed to write TSDF visualization: " + path.string());
+}
+
+void testSyntheticPlaneFusion(const std::filesystem::path& outputDirectory) {
     constexpr std::size_t width = 5;
     constexpr std::size_t height = 5;
     const Eigen::Matrix3f intrinsics =
@@ -47,6 +92,7 @@ void testSyntheticPlaneFusion() {
     require(std::abs(volume.at(1, 1, 2).distance + 0.15f) < 1e-6f &&
                 std::abs(volume.at(1, 1, 2).weight - 2.0f) < 1e-6f,
             "Repeated observations were not averaged into the TSDF");
+    writeTsdfSlice(outputDirectory / "synthetic_tsdf_xz.png", volume, 1);
 }
 
 void testPoseTransformAndInvalidDepth() {
@@ -60,13 +106,26 @@ void testPoseTransformAndInvalidDepth() {
     require(std::abs(volume.at(0, 0, 0).distance - 0.5f) < 1e-6f,
             "Fusion did not transform voxels from world space into camera space");
 
-    kinfu::cpu::TsdfVolume invalidVolume(
-        1, 1, 1, 0.2f, 0.5f, Eigen::Vector3f(-0.1f, -0.1f, 0.9f));
-    const std::vector<float> invalidDepth{std::numeric_limits<float>::quiet_NaN()};
-    const std::size_t updated = kinfu::cpu::fuseDepthFrame(
-        invalidVolume, invalidDepth, 1, 1, intrinsics, cameraToWorld);
-    require(updated == 0 && invalidVolume.at(0, 0, 0).weight == 0.0f,
-            "Invalid depth was fused into the volume");
+    const std::array<float, 4> invalidDepths{
+        0.0f, -1.0f, std::numeric_limits<float>::quiet_NaN(),
+        std::numeric_limits<float>::infinity()};
+    for (float invalidDepth : invalidDepths) {
+        kinfu::cpu::TsdfVolume invalidVolume(
+            1, 1, 1, 0.2f, 0.5f, Eigen::Vector3f(-0.1f, -0.1f, 0.9f));
+        const std::size_t updated = kinfu::cpu::fuseDepthFrame(
+            invalidVolume, std::span<const float>(&invalidDepth, 1), 1, 1,
+            intrinsics, cameraToWorld);
+        require(updated == 0 && invalidVolume.at(0, 0, 0).weight == 0.0f,
+                "Invalid depth was fused into the volume");
+    }
+
+    kinfu::cpu::TsdfVolume outsideImageVolume(
+        1, 1, 1, 0.2f, 0.5f, Eigen::Vector3f(0.9f, -0.1f, 0.9f));
+    require(kinfu::cpu::fuseDepthFrame(
+                outsideImageVolume, validDepth, 1, 1, intrinsics,
+                Eigen::Matrix4f::Identity()) == 0 &&
+                outsideImageVolume.at(0, 0, 0).weight == 0.0f,
+            "Voxel projected outside the depth image was fused");
 }
 
 void testMaximumWeightCap() {
@@ -80,9 +139,16 @@ void testMaximumWeightCap() {
     }
     require(std::abs(volume.at(0, 0, 0).weight - 1.5f) < 1e-6f,
             "TSDF observation weight exceeded its configured maximum");
+    const float cappedDistance = volume.at(0, 0, 0).distance;
+    const std::vector<float> differentDepth{1.2f};
+    require(kinfu::cpu::fuseDepthFrame(
+                volume, differentDepth, 1, 1, intrinsics,
+                Eigen::Matrix4f::Identity()) == 0 &&
+                volume.at(0, 0, 0).distance == cappedDistance,
+            "Capped TSDF voxel accepted another observation");
 }
 
-void testGroundTruthSequence() {
+void testGroundTruthSequence(const std::filesystem::path& outputDirectory) {
     const std::filesystem::path datasetDirectory =
         std::filesystem::path(KINFU_SOURCE_DIR) / "data" /
         "rgbd_dataset_freiburg1_xyz";
@@ -136,17 +202,24 @@ void testGroundTruthSequence() {
                 "Sequential ground-truth frame did not add observations to the volume");
         totalWeight = frameTotalWeight;
     }
+    writeTsdfSlice(outputDirectory / "dataset_tsdf_xz.png", volume,
+                   volume.height() / 2);
 }
 
 }  // namespace
 
-int main() {
+int main(int argc, char** argv) {
     try {
-        testSyntheticPlaneFusion();
+        const std::filesystem::path outputDirectory =
+            argc > 1 ? argv[1] : "tsdf_visuals";
+        std::filesystem::create_directories(outputDirectory);
+        testSyntheticPlaneFusion(outputDirectory);
         testPoseTransformAndInvalidDepth();
         testMaximumWeightCap();
-        testGroundTruthSequence();
-        std::cout << "CPU TSDF tests passed.\n";
+        testGroundTruthSequence(outputDirectory);
+        std::cout << "CPU TSDF tests passed.\n"
+                  << "TSDF visualizations written to "
+                  << std::filesystem::absolute(outputDirectory).string() << '\n';
         return 0;
     } catch (const std::exception& error) {
         std::cerr << "CPU TSDF test failed: " << error.what() << '\n';

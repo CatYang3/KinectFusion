@@ -103,7 +103,7 @@ while (sensor.processNextFrame()) {
 }
 ```
 
-Run the TSDF unit tests (including the local fr1/xyz ground-truth sequence test when the dataset is downloaded) with `cmake --build build --target cpu_tsdf_test` followed by `ctest --test-dir build -R cpu_tsdf_test --output-on-failure`.
+Run the TSDF tests (including the local fr1/xyz ground-truth sequence check when the dataset is downloaded) with `cmake --build build --target cpu_tsdf_test` followed by `ctest --test-dir build -R cpu_tsdf_test --output-on-failure`. The tests also check invalid/non-positive depths, out-of-image projections, and that capped voxels reject further observations. They write an enlarged X-Z TSDF slice for the synthetic plane to `tsdf_visuals/synthetic_tsdf_xz.png` in the test working directory; when the dataset is available, they also write the middle X-Z slice of the fused volume as `dataset_tsdf_xz.png`. Image X runs left to right, Z runs bottom to top, and each image is viewed along the fixed Y axis. Unobserved voxels are black, positive distances are blue, negative distances are red, and values near the surface are pale. Pass a directory argument to `cpu_tsdf_test` to choose another output location.
 
 ### Preprocessing tests and visual output
 
@@ -114,28 +114,8 @@ cmake --build build --target cpu_preprocessing_test
 ctest --test-dir build --output-on-failure
 ```
 
-The test checks bilateral noise reduction and invalid-pixel handling, depth downsampling, vertex projection, normal orientation, and pyramid dimensions/intrinsics. It writes `preprocessing_visuals/depth_input.png`, `depth_filtered.png`, and `normal_map.png` into the build directory (magenta marks invalid pixels). When the local `fr1/xyz` dataset is present, it also processes the first two frames with `VirtualSensor`, writes the first frame's filtered-depth and normal-map previews, and exports colored `COFF` meshes as `preprocessing_visuals/frame_0.off` and `frame_1.off`. Each mesh uses filtered camera-space vertices, RGBX color sampled from the corresponding color frame, and triangles spanning no edge larger than 2 cm. Depth points are projected into the color camera using the sensor's depth/color intrinsics and extrinsics. Open the meshes in a viewer or load them in MATLAB:
+The test checks bilateral noise reduction and invalid-pixel handling, depth downsampling, vertex projection, normal orientation, and pyramid dimensions/intrinsics. It writes `preprocessing_visuals/depth_input.png`, `depth_filtered.png`, and `normal_map.png` into the build directory (magenta marks invalid pixels). When the local `fr1/xyz` dataset is present, it also processes the first two frames with `VirtualSensor`, writes the first frame's filtered-depth and normal-map previews, and exports colored `COFF` meshes as `preprocessing_visuals/frame_0.off` and `frame_1.off`. Each mesh uses filtered camera-space vertices, RGBX color sampled from the corresponding color frame, and triangles spanning no edge larger than 2 cm. Depth points are projected into the color camera using the sensor's depth/color intrinsics and extrinsics. 
 
-```matlab
-function show_off(filename)
-    fid = fopen(filename, 'r');
-    assert(fid >= 0, 'Could not open OFF file: %s', filename);
-    cleanup = onCleanup(@() fclose(fid));
-    assert(strcmp(strtrim(fgetl(fid)), 'COFF'), 'Expected colored OFF (COFF) file');
-    counts = fscanf(fid, '%d', 3);
-    vertexCount = counts(1);
-    faceCount = counts(2);
-    vertices = fscanf(fid, '%f', [7, vertexCount])';
-    facesWithSize = fscanf(fid, '%d', [4, faceCount])';
-    faces = facesWithSize(:, 2:4) + 1; % OFF uses zero-based vertex indices.
-    trisurf(faces, vertices(:,1), vertices(:,2), vertices(:,3), ...
-        'FaceVertexCData', vertices(:,4:6) / 255, ...
-        'FaceColor', 'interp', 'EdgeColor', 'none');
-    axis equal;
-    xlabel('X (m)'); ylabel('Y (m)'); zlabel('Z (m)');
-    cameratoolbar;
-end
-```
 
 Call `show_off('build/preprocessing_visuals/frame_0.off')` from the repository root (adjust `build` to the build directory you used). The mesh files use camera coordinates for each frame, not world-aligned fused geometry. To choose another output directory, run `cpu_preprocessing_test <directory>`.
 
