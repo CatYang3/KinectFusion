@@ -42,8 +42,12 @@ add_library(stb INTERFACE)
 target_include_directories(stb INTERFACE ${CMAKE_SOURCE_DIR}/third_party/stb)
 
 add_library(kinfu_core
+  src/core/camera.cpp
+  src/core/config.cpp
   src/core/image_io.cpp
   src/core/pipeline.cpp
+  src/core/tum_dataset_source.cpp
+  src/core/volume.cpp
   src/cpu/cpu_backend.cpp
   src/cpu/preprocessing.cpp
   src/cpu/tsdf.cpp

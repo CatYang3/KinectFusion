@@ -1,67 +1,31 @@
 #pragma once
 
-#include "kinfu/VirtualSensor.h"
-
-#include <cstddef>
-#include <span>
-#include <vector>
+#include "kinfu/camera.h"
+#include "kinfu/config.h"
+#include "kinfu/image.h"
+#include "kinfu/surface.h"
 
 namespace kinfu::cpu {
 
-using DepthMap = std::vector<float>;
-using VectorMap = std::vector<Eigen::Vector3f>;
+// Edge-preserving smoothing of a depth map. Invalid pixels stay invalid.
+DepthMap bilateralFilter(const DepthMap& depth, const FilterConfig& config = {});
 
-inline constexpr float invalidDepth = MINF;
-inline constexpr float defaultMaximumDepthDifference = 0.1f;
+// Halves the resolution (rounding up) by averaging the valid pixels of each 2x2 block.
+DepthMap downsampleDepth(const DepthMap& depth);
 
-struct BilateralFilterParameters {
-    int radius = 2;
-    float spatialSigma = 2.0f;
-    float depthSigma = 0.04f;
-};
+VertexMap createVertexMap(const DepthMap& depth, const Intrinsics& intrinsics);
 
-struct FrameLevel {
-    std::size_t width = 0;
-    std::size_t height = 0;
-    DepthMap depth;
-    VectorMap vertices;
-    VectorMap normals;
-    Eigen::Matrix3f intrinsics = Eigen::Matrix3f::Identity();
-};
+// Normals point toward the camera. A pixel is invalid if it or a neighbor is invalid,
+// or if a neighbor's depth differs by more than maximumDepthDifference.
+NormalMap createNormalMap(const DepthMap& depth,
+                          const VertexMap& vertices,
+                          float maximumDepthDifference);
 
-DepthMap bilateralFilter(std::span<const float> depth,
-                         std::size_t width,
-                         std::size_t height,
-                         const BilateralFilterParameters& parameters = {});
-
-DepthMap downsampleDepth(std::span<const float> depth,
-                         std::size_t width,
-                         std::size_t height);
-
-VectorMap createVertexMap(std::span<const float> depth,
-                          std::size_t width,
-                          std::size_t height,
-                          const Eigen::Matrix3f& intrinsics);
-
-VectorMap createNormalMap(std::span<const float> depth,
-                          std::span<const Eigen::Vector3f> vertices,
-                          std::size_t width,
-                          std::size_t height,
-                          float maximumDepthDifference = defaultMaximumDepthDifference);
-
-std::vector<FrameLevel> buildFramePyramid(
-    std::span<const float> depth,
-    std::size_t width,
-    std::size_t height,
-    const Eigen::Matrix3f& intrinsics,
-    std::size_t levelCount,
-    const BilateralFilterParameters& filterParameters = {},
-    float maximumDepthDifference = defaultMaximumDepthDifference);
-
-std::vector<FrameLevel> buildFramePyramid(
-    const VirtualSensor& sensor,
-    std::size_t levelCount,
-    const BilateralFilterParameters& filterParameters = {},
-    float maximumDepthDifference = defaultMaximumDepthDifference);
+// Stage 1 of the pipeline: filter, then build `levelCount` levels of depth, vertex and normal maps.
+// `intrinsics` (including its width and height) describe level 0.
+SurfacePyramid buildFramePyramid(const DepthMap& depth,
+                                 const Intrinsics& intrinsics,
+                                 int levelCount,
+                                 const FilterConfig& config = {});
 
 }  // namespace kinfu::cpu

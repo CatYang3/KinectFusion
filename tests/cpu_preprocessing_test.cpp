@@ -1,5 +1,7 @@
 #include "kinfu/cpu/preprocessing.h"
+#include "kinfu/tum_dataset_source.h"
 
+#define STB_IMAGE_WRITE_IMPLEMENTATION
 #include <stb_image_write.h>
 
 #include <algorithm>
@@ -18,9 +20,11 @@
 
 namespace {
 
-using kinfu::cpu::DepthMap;
-using kinfu::cpu::FrameLevel;
-using kinfu::cpu::VectorMap;
+using kinfu::DepthMap;
+using kinfu::NormalMap;
+using kinfu::SurfaceLevel;
+using kinfu::SurfacePyramid;
+using kinfu::VertexMap;
 
 void require(bool condition, const std::string& message) {
     if (!condition) {
@@ -30,15 +34,13 @@ void require(bool condition, const std::string& message) {
 
 void writeDepthImage(const std::filesystem::path& path,
                      const DepthMap& depth,
-                     std::size_t width,
-                     std::size_t height,
                      float minimum,
                      float maximum) {
-    std::vector<unsigned char> pixels(depth.size() * 3);
-    for (std::size_t i = 0; i < depth.size(); ++i) {
-        const float value = depth[i];
+    std::vector<unsigned char> pixels(depth.data.size() * 3);
+    for (std::size_t i = 0; i < depth.data.size(); ++i) {
+        const float value = depth.data[i];
         std::array<unsigned char, 3> pixel{};
-        if (!std::isfinite(value)) {
+        if (!kinfu::isValidDepth(value)) {
             pixel = {255, 0, 255};
         } else {
             const float normalized = std::clamp((value - minimum) / (maximum - minimum),
@@ -50,21 +52,18 @@ void writeDepthImage(const std::filesystem::path& path,
         std::copy(pixel.begin(), pixel.end(), pixels.begin() +
                   static_cast<std::ptrdiff_t>(3 * i));
     }
-    require(stbi_write_png(path.string().c_str(), static_cast<int>(width),
-                           static_cast<int>(height), 3, pixels.data(),
-                           static_cast<int>(width * 3)) != 0,
+    require(stbi_write_png(path.string().c_str(), depth.width, depth.height, 3,
+                           pixels.data(), depth.width * 3) != 0,
             "Failed to write visual confirmation image: " + path.string());
 }
 
 void writeNormalImage(const std::filesystem::path& path,
-                      const VectorMap& normals,
-                      std::size_t width,
-                      std::size_t height) {
-    std::vector<unsigned char> pixels(normals.size() * 3);
-    for (std::size_t i = 0; i < normals.size(); ++i) {
-        const Eigen::Vector3f& normal = normals[i];
+                      const NormalMap& normals) {
+    std::vector<unsigned char> pixels(normals.data.size() * 3);
+    for (std::size_t i = 0; i < normals.data.size(); ++i) {
+        const Eigen::Vector3f& normal = normals.data[i];
         std::array<unsigned char, 3> pixel{};
-        if (!normal.allFinite()) {
+        if (!normal.allFinite() || normal.isZero(0.0f)) {
             pixel = {255, 0, 255};
         } else {
             const Eigen::Vector3f color = (normal.array() * 0.5f + 0.5f) * 255.0f;
@@ -75,88 +74,51 @@ void writeNormalImage(const std::filesystem::path& path,
         std::copy(pixel.begin(), pixel.end(), pixels.begin() +
                   static_cast<std::ptrdiff_t>(3 * i));
     }
-    require(stbi_write_png(path.string().c_str(), static_cast<int>(width),
-                           static_cast<int>(height), 3, pixels.data(),
-                           static_cast<int>(width * 3)) != 0,
+    require(stbi_write_png(path.string().c_str(), normals.width, normals.height, 3,
+                           pixels.data(), normals.width * 3) != 0,
             "Failed to write visual confirmation image: " + path.string());
 }
 
 std::pair<std::size_t, std::size_t> writeOffMesh(
     const std::filesystem::path& path,
-    const FrameLevel& frame,
-    const VirtualSensor& sensor,
+    const SurfaceLevel& surface,
+    const kinfu::Frame& frame,
     float edgeThreshold) {
-    const std::size_t pixelCount = frame.width * frame.height;
-    require(frame.width > 1 && frame.height > 1 &&
-                frame.vertices.size() == pixelCount &&
-                sensor.getColorRGBX() != nullptr,
+    const int width = surface.depth.width;
+    const int height = surface.depth.height;
+    const std::size_t pixelCount = surface.depth.data.size();
+    require(width > 1 && height > 1 &&
+                surface.vertices.width == width && surface.vertices.height == height &&
+                frame.color.width == width && frame.color.height == height,
             "Cannot export malformed vertex map to OFF");
 
-    const std::size_t colorWidth = sensor.getColorImageWidth();
-    const std::size_t colorHeight = sensor.getColorImageHeight();
-    const BYTE* colorMap = sensor.getColorRGBX();
-    const Eigen::Matrix3f colorIntrinsics = sensor.getColorIntrinsics();
-    const Eigen::Matrix4f depthToColor =
-        sensor.getColorExtrinsics() * sensor.getDepthExtrinsics().inverse();
-    require(colorWidth > 0 && colorHeight > 0 && colorIntrinsics.allFinite() &&
-                depthToColor.allFinite(),
-            "Cannot project vertices with invalid color camera parameters");
     std::vector<std::array<unsigned char, 4>> vertexColors(pixelCount,
                                                              {0, 0, 0, 0});
     for (std::size_t i = 0; i < pixelCount; ++i) {
-        const Eigen::Vector3f& vertex = frame.vertices[i];
-        if (!vertex.allFinite()) {
-            continue;
-        }
-
-        const Eigen::Vector4f depthPoint(vertex.x(), vertex.y(), vertex.z(), 1.0f);
-        const Eigen::Vector3f colorPoint = (depthToColor * depthPoint).head<3>();
-        if (!colorPoint.allFinite() || colorPoint.z() <= 0.0f) {
-            continue;
-        }
-        const Eigen::Vector3f projected = colorIntrinsics * colorPoint;
-        if (!projected.allFinite() || projected.z() <= 0.0f) {
-            continue;
-        }
-
-        const auto colorX = static_cast<std::int64_t>(
-            std::floor(projected.x() / projected.z()));
-        const auto colorY = static_cast<std::int64_t>(
-            std::floor(projected.y() / projected.z()));
-        if (colorX < 0 || colorY < 0 ||
-            colorX >= static_cast<std::int64_t>(colorWidth) ||
-            colorY >= static_cast<std::int64_t>(colorHeight)) {
-            continue;
-        }
-
-        const std::size_t colorIndex =
-            static_cast<std::size_t>(colorY) * colorWidth +
-            static_cast<std::size_t>(colorX);
-        vertexColors[i] = {colorMap[4 * colorIndex],
-                           colorMap[4 * colorIndex + 1],
-                           colorMap[4 * colorIndex + 2],
-                           colorMap[4 * colorIndex + 3]};
+        const auto& color = frame.color.data[i];
+        vertexColors[i] = {color[0], color[1], color[2], color[3]};
     }
 
     const std::size_t invalidIndex = std::numeric_limits<std::size_t>::max();
     std::vector<std::size_t> vertexIndices(pixelCount, invalidIndex);
     std::size_t validVertexCount = 0;
     for (std::size_t i = 0; i < pixelCount; ++i) {
-        if (frame.vertices[i].allFinite()) {
+        if (surface.vertices.data[i].squaredNorm() > 0.0f) {
             vertexIndices[i] = validVertexCount++;
         }
     }
 
     std::vector<std::array<std::size_t, 3>> faces;
-    faces.reserve((frame.width - 1) * (frame.height - 1) * 2);
+    faces.reserve(static_cast<std::size_t>(width - 1) *
+                  static_cast<std::size_t>(height - 1) * 2);
     const auto addFaceIfContinuous = [&](std::size_t a, std::size_t b, std::size_t c) {
         if (vertexIndices[a] == invalidIndex || vertexIndices[b] == invalidIndex ||
             vertexIndices[c] == invalidIndex) {
             return;
         }
-        const Eigen::Vector3f& va = frame.vertices[a];
-        const Eigen::Vector3f& vb = frame.vertices[b];
-        const Eigen::Vector3f& vc = frame.vertices[c];
+        const Eigen::Vector3f& va = surface.vertices.data[a];
+        const Eigen::Vector3f& vb = surface.vertices.data[b];
+        const Eigen::Vector3f& vc = surface.vertices.data[c];
         if ((va - vb).norm() < edgeThreshold &&
             (va - vc).norm() < edgeThreshold &&
             (vb - vc).norm() < edgeThreshold) {
@@ -165,10 +127,10 @@ std::pair<std::size_t, std::size_t> writeOffMesh(
         }
     };
 
-    for (std::size_t y = 0; y + 1 < frame.height; ++y) {
-        for (std::size_t x = 0; x + 1 < frame.width; ++x) {
-            const std::size_t topLeft = y * frame.width + x;
-            const std::size_t bottomLeft = topLeft + frame.width;
+    for (int y = 0; y + 1 < height; ++y) {
+        for (int x = 0; x + 1 < width; ++x) {
+            const std::size_t topLeft = static_cast<std::size_t>(y) * width + x;
+            const std::size_t bottomLeft = topLeft + static_cast<std::size_t>(width);
             const std::size_t topRight = topLeft + 1;
             const std::size_t bottomRight = bottomLeft + 1;
             addFaceIfContinuous(topLeft, bottomLeft, topRight);
@@ -182,8 +144,8 @@ std::pair<std::size_t, std::size_t> writeOffMesh(
     output << std::setprecision(std::numeric_limits<float>::max_digits10);
     std::size_t coloredVertexCount = 0;
     for (std::size_t i = 0; i < pixelCount; ++i) {
-        const Eigen::Vector3f& vertex = frame.vertices[i];
-        if (vertex.allFinite()) {
+        const Eigen::Vector3f& vertex = surface.vertices.data[i];
+        if (vertex.squaredNorm() > 0.0f) {
             const auto& color = vertexColors[i];
             output << vertex.x() << ' ' << vertex.y() << ' ' << vertex.z() << ' '
                    << static_cast<unsigned int>(color[0]) << ' '
@@ -194,7 +156,7 @@ std::pair<std::size_t, std::size_t> writeOffMesh(
         }
     }
     require(coloredVertexCount > 0,
-            "No valid depth vertices projected into the color image");
+            "No valid depth vertices have color samples");
     for (const auto& face : faces) {
         output << "3 " << face[0] << ' ' << face[1] << ' ' << face[2] << '\n';
     }
@@ -248,39 +210,39 @@ std::pair<std::size_t, std::size_t> writeOffMesh(
 }
 
 void testBilateralFilterAndVisuals(const std::filesystem::path& outputDirectory) {
-    constexpr std::size_t width = 64;
-    constexpr std::size_t height = 48;
-    DepthMap noisyDepth(width * height);
-    for (std::size_t y = 0; y < height; ++y) {
-        for (std::size_t x = 0; x < width; ++x) {
+    constexpr int width = 64;
+    constexpr int height = 48;
+    DepthMap noisyDepth(width, height);
+    for (int y = 0; y < height; ++y) {
+        for (int x = 0; x < width; ++x) {
             const int noiseStep = static_cast<int>((x * 17 + y * 23) % 5) - 2;
             const float edgeOffset = x >= width / 2 ? 0.3f : 0.0f;
-            noisyDepth[y * width + x] =
+            noisyDepth.at(x, y) =
                 1.5f + 0.001f * static_cast<float>(x) + edgeOffset +
                 0.0015f * static_cast<float>(y) + 0.012f * static_cast<float>(noiseStep);
         }
     }
-    noisyDepth[(height / 2) * width + width / 4] = kinfu::cpu::invalidDepth;
+    noisyDepth.at(width / 4, height / 2) = 0.0f;
 
-    const DepthMap filtered =
-        kinfu::cpu::bilateralFilter(noisyDepth, width, height);
-    require(filtered.size() == noisyDepth.size(), "Bilateral filter changed map size");
-    require(!std::isfinite(filtered[(height / 2) * width + width / 4]),
+    const DepthMap filtered = kinfu::cpu::bilateralFilter(noisyDepth);
+    require(filtered.width == noisyDepth.width && filtered.height == noisyDepth.height,
+            "Bilateral filter changed map size");
+    require(!kinfu::isValidDepth(filtered.at(width / 4, height / 2)),
             "Bilateral filter should preserve invalid center pixels");
 
     double inputError = 0.0;
     double filteredError = 0.0;
     std::size_t comparedPixels = 0;
-    for (std::size_t y = 5; y + 5 < height; ++y) {
-        for (std::size_t x = 5; x < width / 2 - 5; ++x) {
+    for (int y = 5; y + 5 < height; ++y) {
+        for (int x = 5; x < width / 2 - 5; ++x) {
             const float expected = 1.5f + 0.001f * static_cast<float>(x) +
                                    0.0015f * static_cast<float>(y);
-            const std::size_t index = y * width + x;
-            if (!std::isfinite(noisyDepth[index]) || !std::isfinite(filtered[index])) {
+            if (!kinfu::isValidDepth(noisyDepth.at(x, y)) ||
+                !kinfu::isValidDepth(filtered.at(x, y))) {
                 continue;
             }
-            inputError += std::abs(noisyDepth[index] - expected);
-            filteredError += std::abs(filtered[index] - expected);
+            inputError += std::abs(noisyDepth.at(x, y) - expected);
+            filteredError += std::abs(filtered.at(x, y) - expected);
             ++comparedPixels;
         }
     }
@@ -289,86 +251,71 @@ void testBilateralFilterAndVisuals(const std::filesystem::path& outputDirectory)
                 std::to_string(inputError) + ", filtered=" +
                 std::to_string(filteredError) + ")");
 
-    const Eigen::Matrix3f intrinsics =
-        (Eigen::Matrix3f() << 60.0f, 0.0f, 31.5f,
-         0.0f, 60.0f, 23.5f,
-         0.0f, 0.0f, 1.0f).finished();
-    const VectorMap vertices =
-        kinfu::cpu::createVertexMap(filtered, width, height, intrinsics);
-    const VectorMap normals = kinfu::cpu::createNormalMap(
-        filtered, vertices, width, height);
+    const kinfu::Intrinsics intrinsics{60.0f, 60.0f, 31.5f, 23.5f, width, height};
+    const VertexMap vertices = kinfu::cpu::createVertexMap(filtered, intrinsics);
+    const NormalMap normals = kinfu::cpu::createNormalMap(filtered, vertices, 0.1f);
 
     std::filesystem::create_directories(outputDirectory);
-    writeDepthImage(outputDirectory / "depth_input.png", noisyDepth,
-                    width, height, 1.45f, 1.9f);
-    writeDepthImage(outputDirectory / "depth_filtered.png", filtered,
-                    width, height, 1.45f, 1.9f);
-    writeNormalImage(outputDirectory / "normal_map.png", normals, width, height);
+    writeDepthImage(outputDirectory / "depth_input.png", noisyDepth, 1.45f, 1.9f);
+    writeDepthImage(outputDirectory / "depth_filtered.png", filtered, 1.45f, 1.9f);
+    writeNormalImage(outputDirectory / "normal_map.png", normals);
 }
 
 void testDownsampleAndPyramid() {
-    const std::array<float, 15> depth{
-        1.0f, 1.0f, 2.0f, 2.0f, 3.0f,
-        1.0f, 1.0f, 2.0f, 2.0f, 3.0f,
-        4.0f, 4.0f, kinfu::cpu::invalidDepth, 4.0f, 5.0f};
-    const DepthMap downsampled = kinfu::cpu::downsampleDepth(depth, 5, 3);
-    require(downsampled.size() == 6, "Odd-sized depth downsample has wrong dimensions");
-    require(downsampled[0] == 1.0f && downsampled[1] == 2.0f &&
-                downsampled[2] == 3.0f,
+    DepthMap depth(5, 3);
+    depth.data = {1.0f, 1.0f, 2.0f, 2.0f, 3.0f,
+                  1.0f, 1.0f, 2.0f, 2.0f, 3.0f,
+                  4.0f, 4.0f, 0.0f, 4.0f, 5.0f};
+    const DepthMap downsampled = kinfu::cpu::downsampleDepth(depth);
+    require(downsampled.width == 3 && downsampled.height == 2,
+            "Odd-sized depth downsample has wrong dimensions");
+    require(downsampled.at(0, 0) == 1.0f && downsampled.at(1, 0) == 2.0f &&
+                downsampled.at(2, 0) == 3.0f,
             "Depth downsample averaged the wrong 2x2 samples");
-    require(downsampled[3] == 4.0f && downsampled[4] == 4.0f &&
-                downsampled[5] == 5.0f,
+    require(downsampled.at(0, 1) == 4.0f && downsampled.at(1, 1) == 4.0f &&
+                downsampled.at(2, 1) == 5.0f,
             "Depth downsample did not ignore invalid samples or retain odd edges");
 
-    DepthMap plane(25, 2.0f);
-    const Eigen::Matrix3f intrinsics =
-        (Eigen::Matrix3f() << 2.0f, 0.0f, 2.0f,
-         0.0f, 2.0f, 2.0f,
-         0.0f, 0.0f, 1.0f).finished();
-    const std::vector<FrameLevel> levels =
-        kinfu::cpu::buildFramePyramid(plane, 5, 5, intrinsics, 3);
+    DepthMap plane(5, 5, 2.0f);
+    const kinfu::Intrinsics intrinsics{2.0f, 2.0f, 2.0f, 2.0f, 5, 5};
+    const SurfacePyramid levels =
+        kinfu::cpu::buildFramePyramid(plane, intrinsics, 3);
     require(levels.size() == 3, "Pyramid has the wrong number of levels");
-    require(levels[0].width == 5 && levels[0].height == 5 &&
-                levels[1].width == 3 && levels[1].height == 3 &&
-                levels[2].width == 2 && levels[2].height == 2,
+    require(levels[0].K.width == 5 && levels[0].K.height == 5 &&
+                levels[1].K.width == 3 && levels[1].K.height == 3 &&
+                levels[2].K.width == 2 && levels[2].K.height == 2,
             "Pyramid dimensions are incorrect");
-    require(std::abs(levels[1].intrinsics(0, 0) - 1.0f) < 1e-6f &&
-                std::abs(levels[1].intrinsics(0, 2) - 0.75f) < 1e-6f,
+    require(std::abs(levels[1].K.fx - 1.0f) < 1e-6f &&
+                std::abs(levels[1].K.cx - 0.75f) < 1e-6f,
             "Pyramid intrinsics were not scaled with pixel centers");
 }
 
 void testVertexAndNormalMaps() {
-    constexpr std::size_t width = 5;
-    constexpr std::size_t height = 5;
-    const DepthMap depth(width * height, 2.0f);
-    const Eigen::Matrix3f intrinsics =
-        (Eigen::Matrix3f() << 2.0f, 0.0f, 2.0f,
-         0.0f, 2.0f, 2.0f,
-         0.0f, 0.0f, 1.0f).finished();
-    const VectorMap vertices =
-        kinfu::cpu::createVertexMap(depth, width, height, intrinsics);
-    require((vertices[2 * width + 2] - Eigen::Vector3f(0.0f, 0.0f, 2.0f)).norm() <
+    constexpr int width = 5;
+    constexpr int height = 5;
+    const DepthMap depth(width, height, 2.0f);
+    const kinfu::Intrinsics intrinsics{2.0f, 2.0f, 2.0f, 2.0f, width, height};
+    const VertexMap vertices = kinfu::cpu::createVertexMap(depth, intrinsics);
+    require((vertices.at(2, 2) - Eigen::Vector3f(0.0f, 0.0f, 2.0f)).norm() <
                 1e-6f,
             "Vertex projection at the principal point is incorrect");
 
-    const VectorMap normals =
-        kinfu::cpu::createNormalMap(depth, vertices, width, height);
-    require((normals[2 * width + 2] - Eigen::Vector3f(0.0f, 0.0f, -1.0f)).norm() <
+    const NormalMap normals = kinfu::cpu::createNormalMap(depth, vertices, 0.1f);
+    require((normals.at(2, 2) - Eigen::Vector3f(0.0f, 0.0f, -1.0f)).norm() <
                 1e-6f,
             "Flat plane normal should face the camera");
-    require(!normals[0].allFinite(), "Normal map border should be invalid");
+    require(normals.at(0, 0).isZero(0.0f), "Normal map border should be invalid");
 
     DepthMap withHole = depth;
-    withHole[2 * width + 1] = kinfu::cpu::invalidDepth;
-    const VectorMap holeVertices =
-        kinfu::cpu::createVertexMap(withHole, width, height, intrinsics);
-    const VectorMap holeNormals = kinfu::cpu::createNormalMap(
-        withHole, holeVertices, width, height);
-    require(!holeNormals[2 * width + 2].allFinite(),
+    withHole.at(1, 2) = 0.0f;
+    const VertexMap holeVertices = kinfu::cpu::createVertexMap(withHole, intrinsics);
+    const NormalMap holeNormals =
+        kinfu::cpu::createNormalMap(withHole, holeVertices, 0.1f);
+    require(holeNormals.at(2, 2).isZero(0.0f),
             "Normal should be invalid next to an invalid depth sample");
 }
 
-void testVirtualSensorIntegration(const std::filesystem::path& outputDirectory) {
+void testDatasetSourceIntegration(const std::filesystem::path& outputDirectory) {
     const std::filesystem::path datasetDirectory =
         std::filesystem::path(KINFU_SOURCE_DIR) / "data" /
         "rgbd_dataset_freiburg1_xyz";
@@ -377,44 +324,45 @@ void testVirtualSensorIntegration(const std::filesystem::path& outputDirectory) 
         return;
     }
 
-    VirtualSensor sensor;
-    require(sensor.init(datasetDirectory.string()), "VirtualSensor failed to initialize dataset");
+    kinfu::TumDatasetSource source;
+    require(source.open(datasetDirectory.string()),
+            "TumDatasetSource failed to open the TUM dataset");
+    kinfu::Frame frame;
     for (std::size_t frameIndex = 0; frameIndex < 2; ++frameIndex) {
-        require(sensor.processNextFrame(),
-                "VirtualSensor failed to load dataset frame " +
+        require(source.next(frame),
+                "TumDatasetSource failed to load dataset frame " +
                     std::to_string(frameIndex));
-        const std::vector<FrameLevel> levels =
-            kinfu::cpu::buildFramePyramid(sensor, 3);
+        const SurfacePyramid levels =
+            kinfu::cpu::buildFramePyramid(frame.depth, source.intrinsics(), 3);
         require(levels.size() == 3 &&
-                    levels[0].width == sensor.getDepthImageWidth() &&
-                    levels[0].height == sensor.getDepthImageHeight(),
+                    levels[0].K.width == frame.depth.width &&
+                    levels[0].K.height == frame.depth.height,
                 "Sensor-driven pyramid dimensions do not match the depth frame");
 
         const std::size_t validVertexCount = static_cast<std::size_t>(
-            std::count_if(levels[0].vertices.begin(), levels[0].vertices.end(),
+            std::count_if(levels[0].vertices.data.begin(), levels[0].vertices.data.end(),
                           [](const Eigen::Vector3f& vertex) {
-                              return vertex.allFinite();
+                              return vertex.squaredNorm() > 0.0f;
                           }));
         const std::size_t validNormalCount = static_cast<std::size_t>(
-            std::count_if(levels[0].normals.begin(), levels[0].normals.end(),
+            std::count_if(levels[0].normals.data.begin(), levels[0].normals.data.end(),
                           [](const Eigen::Vector3f& normal) {
-                              return normal.allFinite();
+                              return normal.squaredNorm() > 0.0f;
                           }));
         require(validVertexCount > 0 && validNormalCount > 0,
                 "Sensor-driven maps contain no valid geometry");
 
         if (frameIndex == 0) {
             writeDepthImage(outputDirectory / "dataset_depth_filtered.png",
-                            levels[0].depth, levels[0].width, levels[0].height,
-                            0.3f, 5.0f);
+                            levels[0].depth, 0.3f, 5.0f);
             writeNormalImage(outputDirectory / "dataset_normal_map.png",
-                             levels[0].normals, levels[0].width, levels[0].height);
+                             levels[0].normals);
         }
 
         const std::filesystem::path meshPath =
             outputDirectory / ("frame_" + std::to_string(frameIndex) + ".off");
         const auto [meshVertexCount, faceCount] =
-            writeOffMesh(meshPath, levels[0], sensor, 0.02f);
+            writeOffMesh(meshPath, levels[0], frame, 0.02f);
         require(meshVertexCount > 0 && faceCount > 0,
                 "OFF mesh has no usable vertices or faces: " + meshPath.string());
         std::cout << "Wrote " << meshPath.string() << " (" << meshVertexCount
@@ -431,7 +379,7 @@ int main(int argc, char** argv) {
         testBilateralFilterAndVisuals(outputDirectory);
         testDownsampleAndPyramid();
         testVertexAndNormalMaps();
-        testVirtualSensorIntegration(outputDirectory);
+        testDatasetSourceIntegration(outputDirectory);
         std::cout << "CPU preprocessing tests passed.\n"
                   << "Visual confirmations written to "
                   << std::filesystem::absolute(outputDirectory).string() << '\n';
