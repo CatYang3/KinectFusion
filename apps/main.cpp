@@ -21,11 +21,14 @@ int main()
     kinfu::TsdfVolume volume(volumeConfig);
 
     kinfu::Frame frame;
+    int frameCount = 0;
     while (source.next(frame)) {
         if (frame.groundTruth) {
             kinfu::cpu::integrateDepth(
                 volume, frame.depth, source.intrinsics(), *frame.groundTruth);
         }
-        std::cout << "Processed frame " << frame.timestamp << std::endl;
+        
+        std::cout << "Processed frame " << frameCount << std::endl;
+        ++frameCount;
     }
 }
