@@ -42,10 +42,15 @@ add_library(stb INTERFACE)
 target_include_directories(stb INTERFACE ${CMAKE_SOURCE_DIR}/third_party/stb)
 
 add_library(kinfu_core
+  src/core/camera.cpp
+  src/core/config.cpp
   src/core/image_io.cpp
   src/core/pipeline.cpp
+  src/core/tum_dataset_source.cpp
+  src/core/volume.cpp
   src/cpu/cpu_backend.cpp
   src/cpu/preprocessing.cpp
+  src/cpu/tsdf.cpp
 )
 target_include_directories(kinfu_core PUBLIC include)
 target_link_libraries(kinfu_core PUBLIC Eigen3::Eigen stb)
@@ -62,6 +67,13 @@ if(KINFU_BUILD_TESTS)
     KINFU_SOURCE_DIR="${CMAKE_SOURCE_DIR}"
   )
   add_test(NAME cpu_preprocessing_test COMMAND cpu_preprocessing_test)
+
+  add_executable(cpu_tsdf_test tests/cpu_tsdf_test.cpp)
+  target_link_libraries(cpu_tsdf_test PRIVATE kinfu_core)
+  target_compile_definitions(cpu_tsdf_test PRIVATE
+    KINFU_SOURCE_DIR="${CMAKE_SOURCE_DIR}"
+  )
+  add_test(NAME cpu_tsdf_test COMMAND cpu_tsdf_test)
 endif()
 
 # ---- Vulkan ----

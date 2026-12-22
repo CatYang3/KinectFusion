@@ -20,7 +20,7 @@ Each frame goes through four stages:
 
 1. **Surface measurement:** bilateral filter on the depth map, then vertex and normal maps on 3 pyramid levels.
 2. **Pose estimation:** point-to-plane ICP with projective data association, coarse to fine with 4, 5 and 10 iterations. Each iteration builds a 6×6 system that we solve with Cholesky. Poorly conditioned or very large updates are rejected.
-3. **TSDF fusion:** a 3 m³ volume, 256³ by default (about 1.2 cm per voxel) and up to 512³. Each voxel keeps a 16-bit distance and a weight, updated as a weighted running average.
+3. **TSDF fusion:** a 3 m³ volume, 256³ by default (about 1.2 cm per voxel) and up to 512³. Each voxel keeps a truncated signed distance and an observation weight, updated as a weighted running average.
 4. **Surface prediction:** raycast the volume with ray skipping and interpolate at the zero crossing. The result is the reference for tracking the next frame.
 
 Frames whose pose is rejected are not fused.
@@ -40,81 +40,91 @@ python tools/download_data.py                        # fr1/xyz and fr1/desk
 python tools/download_data.py freiburg1_360 freiburg1_room
 ```
 
-Sequences are extracted into `data/rgbd_dataset_<name>/`. The script also pairs RGB and depth frames by timestamp and rewrites `rgb.txt` and `depth.txt` so they line up (the originals are kept as `rgb_raw.txt` and `depth_raw.txt`). `VirtualSensor` expects this.
+Sequences are extracted into `data/rgbd_dataset_<name>/`. The script also pairs RGB and depth frames by timestamp and rewrites `rgb.txt` and `depth.txt` so they line up (the originals are kept as `rgb_raw.txt` and `depth_raw.txt`). `TumDatasetSource` reads these lists and returns RGB-D `Frame` objects, with an optional camera-to-world ground-truth pose.
 
 ## CPU preprocessing
 
-The CPU preprocessing API is declared in `kinfu/cpu/preprocessing.h`. It consumes the current frame directly from `VirtualSensor`, so no duplicate depth image is needed:
+Shared types live in `include/kinfu/`: `Image<T>` is the row-major 2D image container, `DepthMap`, `ColorMap`, `VertexMap`, and `NormalMap` are aliases of it, and `Frame` contains a timestamp, depth and color images, plus an optional ground-truth pose. Camera intrinsics are represented by `Intrinsics`; poses use the camera-to-world convention.
+
+The CPU preprocessing API is declared in `kinfu/cpu/preprocessing.h`. `TumDatasetSource` supplies frames, and `buildFramePyramid` takes a depth image and the source's intrinsics:
 
 ```cpp
-#include <kinfu/VirtualSensor.h>
+#include <kinfu/tum_dataset_source.h>
 #include <kinfu/cpu/preprocessing.h>
 
 #include <iostream>
 
 int main() {
-    VirtualSensor sensor;
-    if (!sensor.init("data/rgbd_dataset_freiburg1_xyz")) {
+    kinfu::TumDatasetSource source;
+    if (!source.open("data/rgbd_dataset_freiburg1_xyz")) {
         std::cerr << "Could not load dataset\n";
         return 1;
     }
 
-    while (sensor.processNextFrame()) {
-        const auto levels = kinfu::cpu::buildFramePyramid(sensor, 3);
-        // Full, half, quarter resolution.
-        const auto& fullResolution = levels[0];
-        // The row-major depth, vertices, and normals are ready for processing.
+    kinfu::Frame frame;
+    while (source.next(frame)) {
+        const auto pyramid =
+            kinfu::cpu::buildFramePyramid(frame.depth, source.intrinsics(), 3);
+        const auto& fullResolution = pyramid[0];
+        // Access maps with at(x, y), e.g. fullResolution.depth.at(x, y).
     }
     return 0;
 }
 ```
 
-This header lives at `include/kinfu/cpu/preprocessing.h`. The compiler must have the repository's `include/` directory on its header search path. In this project's CMake build, link your executable to `kinfu_core`; that target exports the project headers, Eigen, and stb include paths:
+`buildFramePyramid` filters the input once, then builds depth, vertex, and normal maps at each level. Each `SurfaceLevel` stores its scaled `Intrinsics` in `K`, and its maps as `Image<T>` objects with their own dimensions and row-major `data`; use `at(x, y)` for pixel access. Depths are in meters. Zero or non-finite depth is invalid; invalid vertex and normal entries are zero vectors.
+
+The default `FilterConfig` uses radius 2, spatial sigma 2 pixels, depth sigma 0.04 m, and a 0.1 m maximum depth difference for normal estimation. Pass a `FilterConfig` as the fourth argument to `buildFramePyramid` to customize these values. The lower-level `bilateralFilter`, `downsampleDepth`, `createVertexMap`, and `createNormalMap` functions operate directly on the same image types.
+
+Headers are under `include/kinfu/` and `include/kinfu/cpu/`. Link executables to `kinfu_core`; it provides the core implementations and exports the project, Eigen, and stb include paths:
 
 ```cmake
 add_executable(preprocess_demo apps/preprocess_demo.cpp)
 target_link_libraries(preprocess_demo PRIVATE kinfu_core)
 ```
 
-If adding the code to the existing `kinfu_run` app, it already links `kinfu_core`. Reload/reconfigure the CMake project after changing `CMakeLists.txt`; do not compile the source directly without the include paths and dependencies.
+`kinfu_core` is the CMake library target name; there is no separate target named `kinfu`. Image loading is provided by `kinfu/image_io.h`. The test executables write their own PNG previews using stb's image-writing header.
 
-`kinfu_core` is the CMake library target name; there is no separate target named `kinfu`. Likewise, `stb_image_write.h` is a header-only API, not a library to link separately. Its implementation is compiled once in `src/core/image_io.cpp`, and clients that need it should link `kinfu_core` rather than defining `STB_IMAGE_WRITE_IMPLEMENTATION` themselves.
+### CPU TSDF fusion
 
-`buildFramePyramid` reads `VirtualSensor`'s current depth buffer, image dimensions, and depth intrinsics directly. It applies the bilateral filter once, then creates depth, vertex, and normal maps for each level. Each `FrameLevel` stores its `width` and `height`; maps are row-major vectors indexed by `y * width + x`. Depths are in meters; non-finite or non-positive depths are invalid and invalid depth outputs use the sensor's `MINF` convention (also exposed as `kinfu::cpu::invalidDepth`). Invalid vertex and normal entries have non-finite components; check `allFinite()` before using them.
+The CPU integration API is in `kinfu/cpu/tsdf.h`; volume types are in `kinfu/volume.h`. Configure the volume resolution, voxel size, truncation distance, world-space origin, and maximum weight with `VolumeConfig`. `TsdfVolume` stores `Voxel` values (`tsdf` and `weight`) with x varying fastest. `integrateDepth` projects each voxel center into the depth image and applies a capped running average within the truncation band:
 
-The default bilateral filter uses radius 2, spatial sigma 2 pixels, and depth sigma 0.04 m. To tune it, pass `kinfu::cpu::BilateralFilterParameters{radius, spatialSigma, depthSigma}` as the third argument to `buildFramePyramid`. Lower-level functions are available individually and accept a `std::span` over row-major depth data plus its dimensions.
+`TumDatasetSource` supplies ground-truth camera-to-world poses when available. Pose estimation is not implemented yet, so callers provide a pose to `integrateDepth`; frames without a ground-truth pose must not be fused using that pose.
+
+```cpp
+kinfu::TumDatasetSource source;
+if (!source.open("data/rgbd_dataset_freiburg1_xyz")) {
+    return 1;
+}
+
+kinfu::VolumeConfig volumeConfig;
+volumeConfig.resolution = Eigen::Vector3i(256, 256, 256);
+volumeConfig.voxelSize = 0.012f;
+volumeConfig.truncation = 0.04f;
+volumeConfig.origin = Eigen::Vector3f(-1.5f, -1.5f, 0.0f);
+kinfu::TsdfVolume volume(volumeConfig);
+
+kinfu::Frame frame;
+while (source.next(frame)) {
+    if (frame.groundTruth) {
+        kinfu::cpu::integrateDepth(
+            volume, frame.depth, source.intrinsics(), *frame.groundTruth);
+    }
+}
+```
+
+The TSDF test covers synthetic plane fusion, pose transformation, invalid depths, out-of-image projections, weight capping, and—when `fr1/xyz` is downloaded—fusion using consecutive ground-truth frames. It writes an enlarged X-Z slice to `tsdf_visuals/synthetic_tsdf_xz.png`; with the dataset present it also writes `dataset_tsdf_xz.png`. X runs left to right, Z runs bottom to top, and Y selects the slice. Unobserved voxels are black, positive distances blue, negative distances red, and near-zero values pale. Pass an output directory argument to `cpu_tsdf_test` to change the destination.
 
 ### Preprocessing tests and visual output
 
-Build and run the synthetic CPU preprocessing test with:
+Build the CPU test targets with:
 
 ```bash
-cmake --build build --target cpu_preprocessing_test
-ctest --test-dir build --output-on-failure
+cmake --build build --target cpu_preprocessing_test cpu_tsdf_test
 ```
 
-The test checks bilateral noise reduction and invalid-pixel handling, depth downsampling, vertex projection, normal orientation, and pyramid dimensions/intrinsics. It writes `preprocessing_visuals/depth_input.png`, `depth_filtered.png`, and `normal_map.png` into the build directory (magenta marks invalid pixels). When the local `fr1/xyz` dataset is present, it also processes the first two frames with `VirtualSensor`, writes the first frame's filtered-depth and normal-map previews, and exports colored `COFF` meshes as `preprocessing_visuals/frame_0.off` and `frame_1.off`. Each mesh uses filtered camera-space vertices, RGBX color sampled from the corresponding color frame, and triangles spanning no edge larger than 2 cm. Depth points are projected into the color camera using the sensor's depth/color intrinsics and extrinsics. Open the meshes in a viewer or load them in MATLAB:
+Run `cpu_preprocessing_test` and `cpu_tsdf_test` from the CMake Tools Test Explorer or your configured CTest runner. The preprocessing test checks bilateral noise reduction and invalid-pixel handling, odd-sized depth downsampling, vertex projection, normal orientation, and pyramid dimensions/intrinsics. It writes `preprocessing_visuals/depth_input.png`, `depth_filtered.png`, and `normal_map.png` into the test working directory; magenta marks invalid pixels. When `fr1/xyz` is available, it also processes the first two frames with `TumDatasetSource`, writes filtered-depth and normal previews for the first frame, and exports colored `COFF` meshes as `preprocessing_visuals/frame_0.off` and `frame_1.off`. The meshes use filtered camera-space vertices, colors from corresponding pixels in the color image, and triangles whose edges are under 2 cm.
 
-```matlab
-function show_off(filename)
-    fid = fopen(filename, 'r');
-    assert(fid >= 0, 'Could not open OFF file: %s', filename);
-    cleanup = onCleanup(@() fclose(fid));
-    assert(strcmp(strtrim(fgetl(fid)), 'COFF'), 'Expected colored OFF (COFF) file');
-    counts = fscanf(fid, '%d', 3);
-    vertexCount = counts(1);
-    faceCount = counts(2);
-    vertices = fscanf(fid, '%f', [7, vertexCount])';
-    facesWithSize = fscanf(fid, '%d', [4, faceCount])';
-    faces = facesWithSize(:, 2:4) + 1; % OFF uses zero-based vertex indices.
-    trisurf(faces, vertices(:,1), vertices(:,2), vertices(:,3), ...
-        'FaceVertexCData', vertices(:,4:6) / 255, ...
-        'FaceColor', 'interp', 'EdgeColor', 'none');
-    axis equal;
-    xlabel('X (m)'); ylabel('Y (m)'); zlabel('Z (m)');
-    cameratoolbar;
-end
-```
 
 Call `show_off('build/preprocessing_visuals/frame_0.off')` from the repository root (adjust `build` to the build directory you used). The mesh files use camera coordinates for each frame, not world-aligned fused geometry. To choose another output directory, run `cpu_preprocessing_test <directory>`.
 
@@ -133,7 +143,7 @@ Call `show_off('build/preprocessing_visuals/frame_0.off')` from the repository r
 ## Tasks
 
 Foundation
-- [ ] `apps/main.cpp` that replays a sequence through `VirtualSensor`
+- [ ] `apps/main.cpp` that replays a sequence through `TumDatasetSource`
 - [ ] Shared types (frame, camera, pyramid, volume) in `include/kinfu/`
 - [ ] Debug image output (depth, normals, raycasts)
 - [ ] Unit tests and CI for the CPU path
@@ -141,7 +151,7 @@ Foundation
 CPU pipeline
 - [x] Bilateral filter and depth pyramid
 - [x] Vertex and normal maps
-- [ ] TSDF volume and update
+- [x] TSDF volume and update (CPU, using ground-truth poses)
 - [ ] Mesh / point cloud export
 - [ ] Raycasting
 - [ ] Point-to-plane ICP with 6×6 solve and update rejection
@@ -168,7 +178,7 @@ Evaluation
 
 ## Build
 
-Needs CMake 3.25+ and a C++20 compiler. Eigen and Ceres are downloaded on the first configure.
+Needs CMake 3.25+, a C++20 compiler, and the Vulkan SDK (including `glslc`). Eigen, GLFW, and Volk are fetched on the first configure.
 
 ```bash
 cmake -S . -B build
@@ -179,10 +189,11 @@ cmake --build build -j
 
 ```
 apps/main.cpp              entry point (kinfu_run)
-include/kinfu/             headers (VirtualSensor.h)
-src/core/                  pipeline, image I/O
-include/kinfu/cpu/         CPU preprocessing API
-src/cpu/                   CPU preprocessing and backend implementation
+include/kinfu/             shared image, frame, camera, config, volume, and data-source types
+include/kinfu/cpu/         CPU preprocessing and TSDF APIs
+src/core/                  camera, config, dataset, volume, and image I/O implementations
+src/cpu/                   CPU preprocessing, TSDF, and backend implementations
+tests/                     CPU preprocessing and TSDF tests
 third_party/stb/           stb_image
 tools/download_data.py     dataset downloader
 data/                      datasets (git-ignored)
