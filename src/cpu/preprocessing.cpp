@@ -117,6 +117,7 @@ NormalMap createNormalMap(const DepthMap& depth,
                           const VertexMap& vertices,
                           float maximumDepthDifference) {
     requireConsistent(depth, "Depth map");
+    requireConsistent(vertices, "Vertex map");
     if (vertices.width != depth.width || vertices.height != depth.height) {
         throw std::invalid_argument("Vertex map size must match the depth map");
     }

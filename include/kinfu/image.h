@@ -26,7 +26,7 @@ struct Image {
 	    : width(w), height(h), data(static_cast<std::size_t>(w) * h, fill) {}
 
 	static T zeroValue() {
-		if constexpr (std::is_base_of_v<Eigen::DenseBase<T>, T>) return T::Zero();
+		if constexpr (requires { T::Zero(); }) return T::Zero();
 		else return T{};
 	}
 
